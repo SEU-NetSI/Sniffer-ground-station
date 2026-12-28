@@ -63,12 +63,15 @@
 #define UWB_OTA_MESSAGE                11u
 
 #define SNIFFER_ACK_SIZE               4u
+#include "relay_control.h"
 
 /* OTA wire protocol. */
 #define OTA_PACKET_START               0u
 #define OTA_PACKET_DATA                1u
 #define OTA_PACKET_END                 2u
-#define OTA_IMAGE_BOOTLOADER           0u
+#define OTA_IMAGE_BOOTLOADER           2u /* Signed Stage 1 only. Type 0 is retired. */
+#define OTA_IMAGE_FLEET                3u /* Signed ticket followed by a signed Stage 1. */
+#define FLEET_TICKET_BYTES             160u
 #define OTA_IMAGE_FIRMWARE             1u
 #define OTA_HEADER_SIZE                6u
 #define OTA_DATA_PAYLOAD_MAX           224u
@@ -93,10 +96,6 @@
 
 #define INPUT_PATH_SIZE                 4096u
 
-static const uint8_t localTxAck[SNIFFER_ACK_SIZE] = {
-    0xACu, 0xC0u, 0x00u, 0x01u
-};
-
 typedef struct {
     uint16_t vid;
     uint16_t pid;
@@ -108,6 +107,8 @@ typedef struct {
     uint8_t endpointOut;
     unsigned int timeoutMs;
     uint8_t imageType;
+    uint32_t confirmedRevision;
+    bool allDevices;
     const char *filePath;
     bool listDevices;
     bool assumeYes;
@@ -121,8 +122,10 @@ typedef struct {
     uint8_t *data;
     uint32_t size;
     uint32_t crc32;
+    uint8_t ticket[FLEET_TICKET_BYTES];
 } Image;
 
+_Static_assert(FLEET_TICKET_BYTES <= OTA_DATA_PAYLOAD_MAX, "Ticket exceeds one START");
 _Static_assert(OTA_START_MESSAGE_SIZE == 14u,
                "START OTA message must be 14 bytes");
 _Static_assert(OTA_MESSAGE_SIZE_MAX == 230u,
@@ -139,8 +142,8 @@ static void printUsage(const char *program)
     printf("Usage: %s [options]\n", program);
     printf("\n");
     printf("Options:\n");
-    printf("  --file <path>              BIN image path; prompted if omitted\n");
-    printf("  --image-type <value>       firmware/1 (default) or bootloader/0\n");
+    printf("  --file <path>              Firmware BIN, signed Stage 1 .pkg or signed .fleet\n");
+    printf("  --image-type <value>       firmware/1 (default), bootloader/2 or fleet/3\n");
     printf("  --device <value>           USB BUS:ADDRESS, or legacy match index (default 0)\n");
     printf("  --vid <value>              USB VID (default 0x%04X)\n",
            CF_USB_VID_DEFAULT);
@@ -155,7 +158,9 @@ static void printUsage(const char *program)
     printf("  --timeout-ms <value>       Bulk transfer timeout (default %u ms)\n",
            USB_TRANSFER_TIMEOUT_MS);
     printf("  --list-devices             List matching USB devices and exit\n");
-    printf("  --yes                      Skip receiver-ready confirmation\n");
+    printf("  --yes                      Skip receiver-ready confirmation (firmware only)\n");
+    printf("  --confirm-stage1 N         Required before transmitting signed Boot revision N\n");
+    printf("  --all                      Required only to send a signed DCA1 all-fleet package\n");
     printf("  --no-local-ack             Do not wait for relay UWB TX completion\n");
     printf("  --verbose                  Print USB metadata and local ACK bytes\n");
     printf("  --dry-run                  Build all packets without opening USB\n");
@@ -233,8 +238,12 @@ static bool parseImageType(const char *text, uint8_t *imageType)
     }
 
     if (strcmp(text, "bootloader") == 0 || strcmp(text, "bl") == 0 ||
-        strcmp(text, "0") == 0) {
+        strcmp(text, "2") == 0) {
         *imageType = OTA_IMAGE_BOOTLOADER;
+        return true;
+    }
+    if (strcmp(text, "fleet") == 0 || strcmp(text, "3") == 0) {
+        *imageType = OTA_IMAGE_FLEET;
         return true;
     }
 
@@ -255,6 +264,8 @@ static bool parseOptions(int argc, char **argv, Options *options)
     options->endpointOut = CF_USB_EP_OUT;
     options->timeoutMs = USB_TRANSFER_TIMEOUT_MS;
     options->imageType = OTA_IMAGE_FIRMWARE;
+    options->confirmedRevision = 0;
+    options->allDevices = false;
     options->filePath = NULL;
     options->listDevices = false;
     options->assumeYes = false;
@@ -279,9 +290,15 @@ static bool parseOptions(int argc, char **argv, Options *options)
             if (!takeOptionValue(argc, argv, &i, &value) ||
                 !parseImageType(value, &options->imageType)) {
                 fprintf(stderr,
-                        "Invalid image type; use firmware/1 or bootloader/0\n");
+                        "Invalid image type; use firmware/1, bootloader/2 or fleet/3\n");
                 return false;
             }
+        } else if (strcmp(argv[i], "--confirm-stage1") == 0) {
+            if (!takeOptionValue(argc, argv, &i, &value) || value[0] == '-' ||
+                !parseUnsigned(value, UINT32_MAX, &parsed) || parsed == 0) return false;
+            options->confirmedRevision = (uint32_t)parsed;
+        } else if (strcmp(argv[i], "--all") == 0) {
+            options->allDevices = true;
         } else if (strcmp(argv[i], "--device") == 0) {
             if (!takeOptionValue(argc, argv, &i, &value)) {
                 return false;
@@ -548,17 +565,17 @@ static bool promptForPath(char *storage, size_t storageSize,
 {
     char *trimmed;
 
-    printf("Enter BIN file path: ");
+    printf("Enter image file path: ");
     fflush(stdout);
 
     if (fgets(storage, (int)storageSize, stdin) == NULL) {
-        fprintf(stderr, "Unable to read BIN path\n");
+        fprintf(stderr, "Unable to read Image path\n");
         return false;
     }
 
     trimmed = trimInput(storage);
     if (*trimmed == '\0') {
-        fprintf(stderr, "BIN path is empty\n");
+        fprintf(stderr, "Image path is empty\n");
         return false;
     }
 
@@ -568,6 +585,100 @@ static bool promptForPath(char *storage, size_t storageSize,
     normalizeInteractiveMsysPath(storage);
     *path = storage;
     return true;
+}
+
+static uint32_t readU32LE(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Only START carries the signed ticket. Preserve the original allocation
+ * so DATA, progress, chunk count and CRC operate on the exact .pkg bytes. */
+static bool unpackFleet(Image *image)
+{
+    if (image->size < FLEET_TICKET_BYTES + 90u ||
+        image->size > FLEET_TICKET_BYTES + 131072u - 32u) return false;
+    memcpy(image->ticket, image->data, FLEET_TICKET_BYTES);
+    image->size -= FLEET_TICKET_BYTES;
+    memmove(image->data, image->data + FLEET_TICKET_BYTES, image->size);
+    image->crc32 = crc32IsoHdlc(image->data, image->size);
+    return true;
+}
+
+static bool validTicket(const Image *image, uint32_t revision, const Options *options)
+{
+    const uint8_t *ticket = image->ticket;
+    if (readU32LE(ticket) != image->size || readU32LE(ticket + 4) != image->crc32 ||
+        readU32LE(ticket + 12) != revision ||
+        memcmp(ticket + 32, image->data + image->size - 64u, 64u)) return false;
+    /* An empty DCF1 address list must never imply all. The operator cannot
+     * broaden a signed scope using a command-line option. */
+    if (!memcmp(ticket + 8, "DCA1", 4)) {
+        static const uint8_t empty[16] = {0};
+        if (memcmp(ticket + 16, empty, sizeof(empty))) return false;
+        puts("DCA1: ALL in-range Fleet Decks sharing this key on this channel, IDs 1..99.");
+        if (!options->dryRun && !options->allDevices) {
+            fprintf(stderr, "Use --all only for an isolated, authorized DCA1 fleet.\n");
+            return false;
+        }
+        return true;
+    }
+    if (memcmp(ticket + 8, "DCF1", 4) || options->allDevices) return false;
+    unsigned ids[50];
+    unsigned count = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        if (!(ticket[16 + i / 8] & (1u << (i % 8)))) continue;
+        if (i == 0 || i > 99 || count >= 50) return false;
+        ids[count++] = i;
+    }
+    if (!count) return false;
+    printf("Fleet ticket addresses (%u):", count);
+    for (unsigned i = 0; i < count; ++i) printf(" %u", ids[i]);
+    putchar('\n');
+    return true;
+}
+
+/* This is a format and target check. Signature verification is mandatory
+ * in the recovery Boot. The signing tool provides offline verification. */
+static bool validTarget(const Image *image, const Options *options)
+{
+    bool fleet = options->imageType == OTA_IMAGE_FLEET;
+    bool stage1 = options->imageType == OTA_IMAGE_BOOTLOADER || fleet;
+    if (options->allDevices && !fleet) return false;
+    if (!stage1 && options->imageType != OTA_IMAGE_FIRMWARE) return false;
+    uint32_t base = stage1 ? 0x08020000u : 0x08040000u;
+    uint32_t size = image->size;
+    if (stage1) {
+        if (size < 90u || size > 131072u - 32u) return false;
+        size -= 80u;
+        const uint8_t *footer = image->data + size;
+        uint32_t revision = readU32LE(footer + 12u);
+        if (memcmp(footer, "DCK1", 4) != 0 || readU32LE(footer + 4) != base ||
+            readU32LE(footer + 8) != size || revision == 0u) return false;
+        if (fleet && !validTicket(image, revision, options)) return false;
+        printf("Stage 1 revision %" PRIu32 ", target 0x08020000.\n", revision);
+        puts(fleet ? "Verify both signatures with fleet_ota.py before broadcast."
+                   : "Verify signature with stage1.py.");
+        if (!options->dryRun && (options->busNumber < 0 || options->deviceAddress < 0)) {
+            fprintf(stderr, "Select a specific Stage 1 relay with --device BUS:ADDRESS.\n");
+            return false;
+        }
+        if (options->assumeYes || !options->waitForLocalAck ||
+            ((!options->dryRun || options->confirmedRevision) && options->confirmedRevision != revision)) {
+            fprintf(stderr, "Use --confirm-stage1 %" PRIu32 " only for authorized Deck maintenance. "
+                            "--yes and --no-local-ack are forbidden.\n", revision);
+            return false;
+        }
+    } else if (size < 10u || size > FIRMWARE_IMAGE_SIZE_MAX || options->confirmedRevision) {
+        return false;
+    }
+    uint32_t sp = readU32LE(image->data), pc = readU32LE(image->data + 4);
+    if ((sp & 7u) || !((sp > 0x20000000u && sp <= 0x20020000u) ||
+        (sp > 0x24000000u && sp <= 0x24080000u) ||
+        (sp > 0x30000000u && sp <= 0x30048000u) ||
+        (sp > 0x38000000u && sp <= 0x38010000u))) return false;
+    return (pc & 1u) && (pc & ~1u) >= base + 8u && (pc & ~1u) <= base + size - 2u;
 }
 
 static bool readImage(const char *path, Image *image)
@@ -580,48 +691,48 @@ static bool readImage(const char *path, Image *image)
 
     file = fopen(path, "rb");
     if (file == NULL) {
-        fprintf(stderr, "Unable to open BIN '%s': %s\n", path,
+        fprintf(stderr, "Unable to open image '%s': %s\n", path,
                 strerror(errno));
         return false;
     }
 
     if (fseek(file, 0, SEEK_END) != 0) {
-        fprintf(stderr, "Unable to seek BIN '%s'\n", path);
+        fprintf(stderr, "Unable to seek image '%s'\n", path);
         fclose(file);
         return false;
     }
 
     fileSize = ftell(file);
     if (fileSize <= 0) {
-        fprintf(stderr, "BIN must contain at least one byte\n");
+        fprintf(stderr, "Image must contain at least one byte\n");
         fclose(file);
         return false;
     }
 
     if ((unsigned long)fileSize > FIRMWARE_IMAGE_SIZE_MAX) {
         fprintf(stderr,
-                "BIN is too large: %ld bytes (maximum %u bytes)\n",
+                "Image is too large: %ld bytes (maximum %u bytes)\n",
                 fileSize, FIRMWARE_IMAGE_SIZE_MAX);
         fclose(file);
         return false;
     }
 
     if (fseek(file, 0, SEEK_SET) != 0) {
-        fprintf(stderr, "Unable to rewind BIN '%s'\n", path);
+        fprintf(stderr, "Unable to rewind image '%s'\n", path);
         fclose(file);
         return false;
     }
 
     image->data = (uint8_t *)malloc((size_t)fileSize);
     if (image->data == NULL) {
-        fprintf(stderr, "Unable to allocate %ld bytes for BIN\n", fileSize);
+        fprintf(stderr, "Unable to allocate %ld bytes for image\n", fileSize);
         fclose(file);
         return false;
     }
 
     bytesRead = fread(image->data, 1u, (size_t)fileSize, file);
     if (bytesRead != (size_t)fileSize) {
-        fprintf(stderr, "Short BIN read: %zu/%ld bytes\n", bytesRead,
+        fprintf(stderr, "Short image read: %zu/%ld bytes\n", bytesRead,
                 fileSize);
         free(image->data);
         image->data = NULL;
@@ -630,7 +741,7 @@ static bool readImage(const char *path, Image *image)
     }
 
     if (fclose(file) != 0) {
-        fprintf(stderr, "Warning: failed to close BIN cleanly\n");
+        fprintf(stderr, "Warning: failed to close image cleanly\n");
     }
 
     image->size = (uint32_t)fileSize;
@@ -803,6 +914,10 @@ static bool prepareUsbInterface(libusb_device_handle *handle,
     }
 #endif
 
+    if (!relayPrepareControl(handle, options->endpointIn, options->timeoutMs)) {
+        (void)libusb_release_interface(handle, options->interfaceNumber);
+        return false;
+    }
     return true;
 }
 
@@ -870,52 +985,10 @@ static bool writePayloadPackets(libusb_device_handle *handle,
     return true;
 }
 
-static bool waitForLocalTxAck(libusb_device_handle *handle,
-                              const Options *options)
+static bool waitForLocalTxAck(libusb_device_handle *handle, const Options *options)
 {
-    uint8_t received[CF_USB_PACKET_SIZE];
-    unsigned int elapsed = 0u;
-    const unsigned int pollTimeout = 100u;
-
-    while (elapsed < LOCAL_TX_ACK_TIMEOUT_MS) {
-        int transferred = 0;
-        unsigned int remaining = LOCAL_TX_ACK_TIMEOUT_MS - elapsed;
-        unsigned int timeout = options->timeoutMs < pollTimeout
-                                   ? options->timeoutMs : pollTimeout;
-        int result;
-
-        if (timeout > remaining) {
-            timeout = remaining;
-        }
-        result = libusb_bulk_transfer(handle, options->endpointIn, received,
-                                      sizeof(received), &transferred,
-                                      timeout);
-
-        elapsed += timeout;
-
-        if (result == LIBUSB_ERROR_TIMEOUT) {
-            continue;
-        }
-        if (result != LIBUSB_SUCCESS) {
-            fprintf(stderr,
-                    "Local TX ACK Bulk IN endpoint 0x%02X failed: %s (%d)\n",
-                    options->endpointIn, libusb_error_name(result), result);
-            return false;
-        }
-
-        if (options->verbose) {
-            printBytes("USB RX", received, (size_t)transferred);
-        }
-
-        if (transferred == (int)SNIFFER_ACK_SIZE &&
-            memcmp(received, localTxAck, SNIFFER_ACK_SIZE) == 0) {
-            return true;
-        }
-    }
-
-    fprintf(stderr,
-            "Timed out waiting for relay UWB TX completion ACK\n");
-    return false;
+    return relayWaitAck(handle, options->endpointIn, options->timeoutMs,
+                        LOCAL_TX_ACK_TIMEOUT_MS, options->verbose);
 }
 
 static bool sendOtaPayload(libusb_device_handle *handle,
@@ -1011,8 +1084,13 @@ static bool broadcastImage(libusb_device_handle *handle,
     uint32_t round;
     uint32_t chunkIndex;
 
-    messageLength = buildStartMessage(message, options->imageType,
-                                      image->size, image->crc32);
+    if (options->imageType == OTA_IMAGE_FLEET) {
+        messageLength = serializeOtaMessage(message, OTA_PACKET_START, OTA_IMAGE_FLEET,
+                                            FLEET_TICKET_BYTES, 0, image->ticket);
+    } else {
+        messageLength = buildStartMessage(message, options->imageType,
+                                          image->size, image->crc32);
+    }
     printBytes("START OTA bytes", message, messageLength);
     printf("START announcement begin: %" PRIu32
            " rounds, %u repeats/round, about %u ms\n",
@@ -1076,12 +1154,26 @@ static bool broadcastImage(libusb_device_handle *handle,
     return true;
 }
 
-static bool confirmReceiverReady(void)
+static bool confirmReceiverReady(const Options *options)
 {
     char input[32];
     char *answer;
 
-    printf("Receivers must already be in Bootloader OTA receive mode.\n");
+    if (options->allDevices) {
+        char required[32];
+        snprintf(required, sizeof(required), "UPDATE ALL %" PRIu32, options->confirmedRevision);
+        puts("Confirm both signatures and every in-range Fleet Deck on this isolated, grounded bench.");
+        printf("Type %s to broadcast: ", required);
+        fflush(stdout);
+        return fgets(input, sizeof(input), stdin) && !strcmp(trimInput(input), required);
+    }
+    if (options->imageType == OTA_IMAGE_FLEET) {
+        puts("Confirm both signatures, the address list and an isolated, grounded fleet in OTA mode.");
+    } else if (options->imageType == OTA_IMAGE_BOOTLOADER) {
+        puts("Confirm the signed package, isolated radio channel and Deck maintenance mode.");
+    } else {
+        puts("Receivers must already be in application OTA receive mode.");
+    }
     printf("Type YES to start broadcasting: ");
     fflush(stdout);
 
@@ -1142,19 +1234,28 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    if ((options.imageType == OTA_IMAGE_FLEET && !unpackFleet(&image)) ||
+        !validTarget(&image, &options)) {
+        fprintf(stderr, "Invalid target, package or confirmation. No USB or RF operation.\n");
+        goto cleanup;
+    }
     totalChunks =
         (image.size + OTA_DATA_PAYLOAD_MAX - 1u) / OTA_DATA_PAYLOAD_MAX;
 
-    printf("BIN path      : %s\n", path);
+    printf("Image path      : %s\n", path);
     printf("image_type    : %u (%s)\n", options.imageType,
            options.imageType == OTA_IMAGE_FIRMWARE ? "firmware" :
-                                                     "bootloader");
+           options.imageType == OTA_IMAGE_FLEET ? "fleet" : "bootloader");
     printf("image_size    : %" PRIu32 " bytes\n", image.size);
     printf("image_crc32   : 0x%08" PRIX32 "\n", image.crc32);
     printf("total_chunks  : %" PRIu32 "\n", totalChunks);
-    printf("cfclient      : watch the target Crazyflie Console for OTA_RX logs\n");
+    if (options.busNumber >= 0) {
+        printf("USB relay     : %d:%d\n", options.busNumber, options.deviceAddress);
+    }
+    puts("Radio destination is broadcast. Local TX does not confirm installation.");
 
-    if (!options.assumeYes && !options.dryRun && !confirmReceiverReady()) {
+    if (!options.dryRun && !options.assumeYes &&
+        !confirmReceiverReady(&options)) {
         fprintf(stderr, "OTA broadcast cancelled\n");
         goto cleanup;
     }
@@ -1192,7 +1293,8 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    printf("OTA broadcast completed\n");
+    puts(options.dryRun ? "Dry run completed. No RF transmission." :
+         "Local broadcast completed. Check each Deck independently. No installation ACK.");
     result = EXIT_SUCCESS;
 
 cleanup:

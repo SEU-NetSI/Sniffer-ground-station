@@ -15,6 +15,9 @@
  * while this program is running.
  */
 
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -53,9 +56,7 @@
 
 #define SNIFFER_ACK_SIZE         4u
 
-static const uint8_t snifferAck[SNIFFER_ACK_SIZE] = {
-    0xACu, 0xC0u, 0x00u, 0x01u
-};
+#include "relay_control.h"
 
 typedef enum {
     BEE_EVENT_ARM = 0,
@@ -526,6 +527,10 @@ static bool prepareUsbInterface(libusb_device_handle *handle,
     }
 #endif
 
+    if (!relayPrepareControl(handle, options->endpointIn, options->timeoutMs)) {
+        (void)libusb_release_interface(handle, options->interfaceNumber);
+        return false;
+    }
     return true;
 }
 
@@ -580,57 +585,10 @@ static bool bulkWriteExact(libusb_device_handle *handle, uint8_t *data,
     return true;
 }
 
-static bool waitForSnifferAck(libusb_device_handle *handle,
-                              const Options *options)
+static bool waitForSnifferAck(libusb_device_handle *handle, const Options *options)
 {
-    uint8_t received[CF_USB_PACKET_SIZE];
-    unsigned int elapsed = 0;
-    const unsigned int pollTimeout = 100;
-
-    while (elapsed < ACK_WAIT_TIMEOUT_MS) {
-        int transferred = 0;
-        unsigned int remaining = ACK_WAIT_TIMEOUT_MS - elapsed;
-        unsigned int timeout = options->timeoutMs < pollTimeout
-                                   ? options->timeoutMs : pollTimeout;
-        if (timeout > remaining) {
-            timeout = remaining;
-        }
-        int result = libusb_bulk_transfer(handle,
-                                          options->endpointIn,
-                                          received,
-                                          sizeof(received),
-                                          &transferred,
-                                          timeout);
-
-        elapsed += timeout;
-
-        if (result == LIBUSB_ERROR_TIMEOUT) {
-            continue;
-        }
-        if (result != LIBUSB_SUCCESS) {
-            fprintf(stderr, "ACK Bulk IN endpoint 0x%02X failed: %s (%d)\n",
-                    options->endpointIn, libusb_error_name(result), result);
-            return false;
-        }
-
-        if (options->verbose) {
-            printBytes("USB RX", received, (size_t)transferred);
-        }
-
-        if (transferred == (int)SNIFFER_ACK_SIZE &&
-            memcmp(received, snifferAck, SNIFFER_ACK_SIZE) == 0) {
-            return true;
-        }
-
-        if (!options->verbose) {
-            printf("Received a non-ACK USB packet (%d bytes); still waiting.\n",
-                   transferred);
-        }
-    }
-
-    fprintf(stderr,
-            "Timed out waiting for UWB TX ACK (expected AC C0 00 01).\n");
-    return false;
+    return relayWaitAck(handle, options->endpointIn, options->timeoutMs,
+                        ACK_WAIT_TIMEOUT_MS, options->verbose);
 }
 
 static bool sendAdminCommand(libusb_device_handle *handle,

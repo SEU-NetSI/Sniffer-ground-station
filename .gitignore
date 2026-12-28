@@ -2,6 +2,7 @@ data/
 sniffer_storage/sniffer_storage
 sniffer_storage/*.o
 sniffer_storage/test_sniffer_storage
+sniffer_storage/test_ground_ota
 sniffer_storage/*.dSYM/
 center
 drone
@@ -13,3 +14,15 @@ __pycache__/
 outputs_binary/
 sniffer_storage/raw_sensor_data_*.bin
 testdata/*.bin
+
+sniffer_storage/ground_ota
+sniffer_storage/ground_admin
+sniffer_storage/*.exe
+sniffer_storage/captures/
+sniffer_storage/.venv/
+
+*.pem
+*.key
+*.p8
+*.fleet
+*.pkg

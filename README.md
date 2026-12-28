@@ -1,5 +1,9 @@
 # Drone Communication Simulation System
 
+> 免逐机按键的二级 Boot 升级请看[团队地面站步骤](Docs/fleet.md)。原来的类型 2 仍需维护按键。
+
+> SNF2 用户请从[地面站采集与维护](Docs/snf2_boot.md)开始。保留原来的分析脚本。旧的 18 字节元数据流和带帧校验的 SNF2 使用不同的解析器。
+
 ## Project Overview
 
 This project is a communication simulation system designed for multi-drone collaborative scenarios, leveraging a "Central Controller (center) + Drone Node (drone)" architecture to accurately model communication interactions among multiple drones. The core value lies in addressing the "black-box nature" of drone communication—by collecting real-time transmission packets and integrating high-precision positioning data (with inter-node distance information) from the VICON system, it fully reproduces the entire "transmit-receive" communication process, making every step of the communication chain traceable and analyzable.

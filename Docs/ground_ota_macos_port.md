@@ -1,5 +1,7 @@
 # ground_ota macOS 移植与使用说明
 
+> **先确认目标**　[SNF2 采集与维护](snf2_boot.md)。应用使用类型 1。类型 2 需板上按键确认。类型 3 使用[团队签名升级工具](fleet.md)，需预先安装 FleetRecovery。
+
 ## 程序架构与通信方向
 
 `ground_ota` 是 PC 侧 OTA 镜像广播工具，不是串口程序、采集文件解析器或接收端刷写程序。它通过 libusb 打开 Crazyflie vendor USB 接口，把 typed downlink metadata 和 OTA payload 发送给作为中继的 Crazyflie；中继固件再构造 `UWB_OTA_MESSAGE` 并通过 UWB 广播。
@@ -32,11 +34,11 @@ OTA payload 以 6 字节 little-endian header 开始：
 | 偏移 | 长度 | 含义 |
 | --- | ---: | --- |
 | 0 | 1 | command type：START `0`、DATA `1`、END `2` |
-| 1 | 1 | image type：bootloader `0`、firmware `1` |
+| 1 | 1 | image type：firmware `1`、本地维护 `2`、Fleet `3`。旧类型 0 停用 |
 | 2 | 2 | body 长度 |
 | 4 | 2 | DATA chunk index；START/END 使用 `0` |
 
-START body 为 8 字节，依次包含 32 位镜像长度和 CRC32。DATA body 最大为 224 字节，END 没有 body。CRC 使用 CRC-32/ISO-HDLC；输入必须是非空的原始 BIN，不是 ELF、ZIP 等容器，单个镜像最大为 262112 字节。
+类型 3 的 START body 为 160 B，包含长度、CRC、授权范围、版本和两份签名。类型 1 和 2 的 START body 为 8 字节，依次包含 32 位镜像长度和 CRC32。DATA body 最大为 224 字节，END 没有 body。CRC 使用 CRC-32/ISO-HDLC。应用 BIN 链接到 0x08040000，最大 262112 字节。二级 Boot 链接到 0x08020000，原始镜像最大 130960 字节，加入 80 字节签名尾部后的 .pkg 最大 131040 字节。
 
 每条消息默认重复发送 3 次，作为固定广播冗余，不是收到远端 NACK 后的自适应重试。程序先广播约 10.24 秒 START announcement，为已经进入 OTA receive mode 的节点提供接收窗口，然后发送 DATA 和 END。这个 START 阶段是 OTA 协议时序，不是 USB 启动卡顿，不应通过缩短 `--timeout-ms` 消除。
 
@@ -102,8 +104,9 @@ make -C sniffer_storage -B ground_ota
 ## 参数与设备选择
 
 ```text
---file PATH             BIN 镜像路径；省略时交互提示输入
---image-type VALUE      firmware/1（默认）或 bootloader/0
+--file PATH             应用 BIN、二级 Boot 签名包 .pkg 或 .fleet 路径
+--image-type VALUE      firmware/1（默认）、bootloader/2 或 fleet/3。批量模式使用 fleet_ota.py 验签和确认
+--confirm-stage1 N      实际发送二级 Boot 必须给出与签名包一致的版本号
 --device BUS:ADDRESS    精确选择设备；仍接受旧版匹配序号
 --vid VALUE             默认 0x0483
 --pid VALUE             默认 0x5740
@@ -112,8 +115,8 @@ make -C sniffer_storage -B ground_ota
 --endpoint-out VALUE    默认 0x01
 --timeout-ms VALUE      Bulk transfer/ACK poll 单次超时，默认 1000 ms；非 Apple 也用于 link-select
 --list-devices          列出匹配 VID/PID 的 BUS:ADDRESS
---yes                   跳过接收端就绪确认
---no-local-ack          不等待中继本地 UWB TX 完成 ACK
+--yes                   只限应用，跳过接收端就绪确认
+--no-local-ack          只限应用，不等待中继本地 UWB TX 完成 ACK
 --verbose               打印 typed metadata 和收到的 ACK 字节
 --dry-run               不打开 USB，构造完整 OTA 序列并跳过延时
 --self-test             执行 CRC 和序列化测试后退出
@@ -121,6 +124,12 @@ make -C sniffer_storage -B ground_ota
 ```
 
 `--image-type` 也接受缩写 `fw` 和 `bl`。本地 ACK 每次最多轮询 100 ms，总等待窗口固定为 1500 ms；增大 `--timeout-ms` 不会扩大该总窗口。
+
+ACK 总等待窗口按单调时钟的实际经过时间计算。Bulk IN 同时承载 Sniffer
+上行，立即读到其他数据不会扣除完整的 100 ms 轮询预算。旧实现按每次
+读取的请求超时累加，在持续上行时可能只读 15 个 USB 包就提前报超时。
+超时日志现在包含实际经过毫秒数、读到的 USB 包数和字节数，便于区分
+没有 USB 上行和有上行但未收到匹配 ACK 的情况。
 
 先使用程序自身枚举设备：
 
@@ -153,11 +162,11 @@ system_profiler SPUSBDataType
   --dry-run
 ```
 
-验证 bootloader 镜像参数和分片时同样应先使用 dry-run：
+先用 Boot 仓库的 `Tools/stage1.py verify` 验证签名，再使用 dry-run 检查目标和分片。签名检查由 Recovery 在板端再次执行。二级 Boot 实发需显式选定 USB 中继，不能使用 `--yes` 或 `--no-local-ack`。
 
 ```sh
 ./sniffer_storage/ground_ota \
-  --file /path/to/bootloader.bin \
+  --file /path/to/stage1-r1.pkg \
   --image-type bootloader \
   --dry-run
 ```
@@ -193,7 +202,7 @@ system_profiler SPUSBDataType
 - Bulk OUT/IN timeout：核对 interface、endpoint 和线缆；`--timeout-ms` 是单次 USB transfer 超时，不会取消约 10 秒 START announcement。
 - macOS 仍出现 `USB link-select request failed`：可能正在运行旧二进制，应使用 `make -C sniffer_storage -B ground_ota` 重建并确认执行路径。
 - `BIN must contain at least one byte` / `BIN is too large`：使用非空原始 BIN，且大小不得超过 262112 字节。
-- `Timed out waiting for relay UWB TX completion ACK`：确认中继支持 `0x0000CCCD` typed downlink、type `11` 和 `AC C0 00 01` 本地 TX ACK；该错误不能通过接收端已经刷写成功来替代判断。
+- `Timed out waiting for relay UWB TX completion ACK`：先确认运行的是按实际时间等待的新主机程序，再确认中继支持 `0x0000CCCD` typed downlink、type `11` 和 `AC C0 00 01` 本地 TX ACK。若中继用零等待 `usbTrySendData()` 排队 ACK，USB 队列满时也可能丢弃 ACK；需查看相应固件的 `otaUsbAckDroppedCount` 等计数验证。主机等待修复不能恢复已被中继丢弃的 ACK；该错误不能通过接收端已经刷写成功来替代判断。
 - `OTA send failed: phase=... chunk=... repeat=... sequence=...`：根据日志定位失败阶段；修复连接或协议问题后，应从完整 OTA 流程重新开始。
 - 接收端没有 OTA 日志：确认其已进入 OTA receive mode、监听 type `11`，且镜像类型与固件设计一致。
 - 程序长时间显示 START announcement：约 10 秒为预期协议行为；如果明显更长，再检查每次本地 ACK 是否超时。

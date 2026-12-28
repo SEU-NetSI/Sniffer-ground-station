@@ -1,5 +1,7 @@
 # ground_admin macOS 移植与使用说明
 
+> [SNF2 操作顺序](snf2_boot.md)　退出记录器并释放 USB。管理工具会先请求停止采集并清空残留 USB 输入。旧设备不支持该请求时应先核对中继版本。`ota` 只用于请求应用更新。二级 Boot 需要在 Deck 本机进入维护模式。
+
 ## 程序架构与通信方向
 
 `ground_admin` 是 PC 侧交互式 ADMIN 命令发送器，不是串口、网络或采集文件解析程序。它通过 libusb 打开 Crazyflie vendor USB 接口，先向 Bulk OUT 端点发送 18 字节下行元数据，再发送 4 字节 ADMIN payload；固件经 UWB 广播命令，并可由 Bulk IN 返回 `AC C0 00 01` ACK。
@@ -8,7 +10,7 @@
 
 ## Windows 与 macOS 接口对应关系
 
-程序使用 libusb，不直接依赖 `windows.h`、`HANDLE`、WinUSB API、COM、Winsock、Windows 线程、`Sleep` 或 Visual Studio 专用函数。Windows 依赖 WinUSB/libusbK 驱动，macOS 使用系统上的 libusb；应用层的设备枚举、open、claim interface、control transfer、Bulk OUT/IN 和 release/close 均使用同一套 libusb API。程序没有文件路径、线程或高精度计时平台差异。
+USB 通信使用 libusb。ACK 超时使用单调时钟，Windows 调用 GetTickCount64，macOS 调用 clock_gettime。Windows 依赖 WinUSB/libusbK 驱动，macOS 使用系统上的 libusb；应用层的设备枚举、open、claim interface、control transfer、Bulk OUT/IN 和 release/close 均使用同一套 libusb API。
 
 Windows 上仍可在 MSYS2 UCRT64 中构建；接口 0 必须绑定兼容 libusb 的 WinUSB/libusbK 驱动。macOS 不需要也不应改成 `/dev/cu.*` 串口。
 

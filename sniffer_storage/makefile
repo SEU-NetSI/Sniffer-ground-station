@@ -65,6 +65,10 @@ TARGET_GROUND_CTRL := ground_control_windows
 TARGET_GROUND_ADMIN := ground_admin
 TARGET_GROUND_OTA  := ground_ota
 TEST_TARGET        := test_sniffer_storage
+TEST_OTA_TARGET    :=
+ifeq ($(PLATFORM),macos)
+TEST_OTA_TARGET    := test_ground_ota
+endif
 
 .PHONY: all clean test
 
@@ -103,10 +107,10 @@ endif
 $(TARGET_TWOWAY): twoway_transport.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS) -pthread
 
-$(TARGET_GROUND_ADMIN): ground_admin.c
+$(TARGET_GROUND_ADMIN): ground_admin.c relay_control.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
-$(TARGET_GROUND_OTA): ground_ota.c
+$(TARGET_GROUND_OTA): ground_ota.c relay_control.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
 ifeq ($(PLATFORM),windows)
@@ -122,10 +126,18 @@ TEST_SOURCES := test_sniffer_storage.c sniffer_capture.c sniffer_buffered_transp
 $(TEST_TARGET): $(TEST_SOURCES) sniffer_capture.h sniffer_buffered_transport.h sniffer_hex.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(TEST_SOURCES)
 
-test: $(TEST_TARGET)
+ifeq ($(PLATFORM),macos)
+$(TEST_OTA_TARGET): test_ground_ota.c ground_ota.c relay_control.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ test_ground_ota.c $(LDLIBS)
+endif
+
+test: $(TEST_TARGET) $(TEST_OTA_TARGET)
 	./$(TEST_TARGET)
+ifeq ($(PLATFORM),macos)
+	./$(TEST_OTA_TARGET)
+endif
 
 clean:
-	rm -f $(TARGET_STORAGE) $(TARGET_PC_UWB) $(TARGET_TWOWAY) $(TARGET_GROUND_CTRL) $(TARGET_GROUND_ADMIN) $(TARGET_GROUND_OTA) $(TEST_TARGET) $(OBJECTS_STORAGE)
+	rm -f $(TARGET_STORAGE) $(TARGET_PC_UWB) $(TARGET_TWOWAY) $(TARGET_GROUND_CTRL) $(TARGET_GROUND_ADMIN) $(TARGET_GROUND_OTA) $(TEST_TARGET) $(TEST_OTA_TARGET) $(OBJECTS_STORAGE)
 	rm -rf $(TEST_TARGET).dSYM
 	rm -f *.exe

@@ -1,5 +1,9 @@
 # Cross-platform Sniffer host
 
+> 免逐机按键的二级 Boot 升级请看[团队地面站步骤](../Docs/fleet.md)。原来的类型 2 仍需维护按键。
+
+> 使用同学的 `capture.py` 或记录 `raw.snf` 的设备，请用[新版 SNF2 采集与维护说明](../Docs/snf2_boot.md)。下文 `sniffer_storage` 的 18 字节上行数据格式属于旧采集链路。
+
 `sniffer_storage` captures the firmware's raw Sniffer byte stream without changing its wire or file format:
 
 ```text
@@ -99,14 +103,21 @@ On macOS, phase analysis can run automatically after the capture file closes:
 ./sniffer_storage \
   --output "raw_sensor_data_$(date +%Y%m%d_%H%M%S).bin" \
   --timeout-ms 1000 \
-  --plot-after-capture \
-  --plot-period-ms 30
+  --plot-after-capture
 ```
 
 The default plot directory is `outputs_binary/<capture-name>/`; override it
 with `--plot-output DIR`. Automatic plotting is off unless requested. The
 analysis globally unwraps the 40-bit timestamp and subtracts the first captured
 timestamp, so the first captured record is plotted at `y=0`.
+
+The default plotting period is **29.96025 ms**, measured from consecutive
+sequence numbers in the two 2026-10-31 captures (`115348` and `115452`). Using
+30 ms instead accumulates about -39.75 microseconds of phase drift per cycle,
+which makes otherwise stable transmissions appear diagonal. This adjusts only
+the plotting reference; actual phase changes and timing jitter remain visible.
+Use `--plot-period-ms N` to override it for other captures. Remove an explicit
+`--plot-period-ms 30` from older commands to use the calibrated default.
 
 The reader uses a large USB staging buffer so that a device's 18/64-byte USB packet is never requested into the parser's smaller 4-byte magic window. It then accumulates partial parser reads, continues across timeouts, checks the 18-byte meta magic and payload length, resynchronizes on the existing magic when bytes are misaligned, and writes only complete records. `Ctrl-C` closes the file, releases interface 0, closes the device, and exits libusb. Final counters include received/stored records and bytes, magic/length errors, truncation, timeouts, transport errors, file failures, and resynchronization.
 
