@@ -1,95 +1,91 @@
-# SNF2 采集和 Deck 维护
+# SNF2 采集和离线解析
 
-> 免逐机按键的二级 Boot 升级请看[团队地面站步骤](fleet.md)。原来的类型 2 仍需维护按键。
+SNF2 是地面站通过 USB 交给电脑的记录格式，包含 UWB 报文、序号和设备统计。使用 `capture.py`、`raw.snf` 的同学可以并排保留原脚本和 [capture_snf2.py](../sniffer_storage/capture_snf2.py)。旧版 18 B 数据流另见[旧采集工具](../sniffer_storage/README.md)。
 
-本页适用于已有团队 SNF2 中继，或由 `crazyflie-firmware-forwarder/adhocuwb` 及其固定的 `AdHocUWB/master` 提交构建的中继。电脑工具在本仓库的 `sniffer_storage` 目录。保留原来的 `capture.py` 和私人分析模块、新建目录保存每次测试。请勿在有本地改动的文件夹中强制覆盖。
-
-## 1. 只采集或离线解析
-
-macOS 先安装 Python 3 和 libusb。离线无绘图模式只用 Python 标准库。下面从仓库根目录运行。Windows 也可用已有的 PyUSB 环境。
-
-```sh
-cd sniffer_storage
-python3 -m venv .venv
-.venv/bin/python -m pip install pyusb
-mkdir -p captures
-.venv/bin/python capture_snf2.py --raw-first --duration 60 --no-plots --output captures/run01
-```
-
-`--raw-first` 采集期间保存 USB 字节，释放设备后再解析。高密度采集建议开启。输出目录需为新目录。多个中继接在同一电脑时，用 `--device-index 0` 等选择 PyUSB 枚举顺序。建议只接一台。Ctrl+C 后等软件完成保存再拔 USB。采集请求不会发送无线命令。
-
-已有 `raw.snf` 可以单独复盘，以下命令不打开 USB，无须连接地面站。
-
-```sh
-python3 -B capture_snf2.py --input captures/run01/raw.snf --output captures/replay01 --no-plots --no-network-report
-```
-
-| 文件 | 含义 |
+| 任务 | 路径 |
 | --- | --- |
-| `raw.snf` | SNF2 原始字节流，包括可能不完整的末帧 |
-| `frames.jsonl` | 逐帧结果，含完整 `raw_hex`。DSR 和 SRv2 的历史及回执分别保留 |
-| `stats.jsonl` | 中继设备计数器原始记录 |
-| `receipts.csv` | 保持原 DSR 列定义。SRv2 的回执看 `frames.jsonl` 中的 `srv2_receipts` |
-| `summary.json` | 采集错误、序号缺口、发射地址、帧长及回执分布、可选网络分析 |
+| 连接 SNF2 中继采集 | 第 1、2、4 节 |
+| 已有 `raw.snf`，只做离线复盘 | 第 1、3、4 节，不需要 USB、PyUSB 或虚拟环境 |
+| 更新应用或二级 Boot | 先退出采集，再按[地面站 OTA 指南](fleet.md)操作 |
 
-私有 `network_report.py` 可继续放在 `capture_snf2.py` 旁边，由 `report(output_directory)` 读取已有输出。没有此文件也能保存上述五项。`--no-network-report` 会跳过它。`--no-plots` 只关内置图。不要提交自己的抓包、密钥或未公开的报告模块。
+## 1. 打开终端
 
-读取统计时，先检查 `connection_error`、`transport_crc_errors`、`capture_sequence_gaps`、`pending_stream_bytes` 和 `device_counter_deltas`。设备重启或计数回绕后请分段看。序号缺口还会受 USB、队列、启停和接收盲区影响，无法直接推导空口丢包率或有效新距离。
+在 VS Code 点 **文件 → 打开文件夹**，选 `Sniffer-ground-station` 根目录。点 **终端 → 新建终端**，以下命令用同一个 macOS zsh 终端执行。第一次获取工程看[地面站指南第 1 节](fleet.md#1-准备地面站)。若已在 `sniffer_storage` 则跳过 `cd`。
 
-```sh
-python3 - captures/run01/summary.json <<'PY'
-import json,sys
-s=json.load(open(sys.argv[1]))
-b=s['frame_budget']
-print('地址数',len(s['sender_ids']),'帧数',s['frames'],'最大帧长含 FCS',b['max_bytes_with_fcs'])
-print('回执数量分布',b['receipt_counts'])
-print('超过 256 B 的空口地址', {k:v for k,v in b['by_sender'].items() if v['over_256']})
+```zsh
+cd sniffer_storage
+python3 -B capture_snf2.py --help
+```
+
+## 2. 连接中继采集
+
+确认使用支持 SNF2 的中继，例如 [crazyflie-firmware-forwarder 的 adhocuwb 分支](https://github.com/SEU-NetSI/crazyflie-firmware-forwarder/tree/adhocuwb) 对应固件。关闭占用该 USB 接口的程序。只接一台最容易核对。采集不会发出无线升级命令。
+
+首次准备 Python 环境，系统缺少 libusb 时先执行 `brew install libusb`。若已有可用的 `.venv`，无需重复创建。安装了 VS Code Python 扩展的同学也可在 `⌘⇧P` 中选 `Python: Select Interpreter`，指向本工程 `sniffer_storage/.venv/bin/python`。下面命令已显式指定解释器，无需激活环境。
+
+```zsh
+python3 -m venv .venv &&
+.venv/bin/python -m pip install pyusb &&
+.venv/bin/python -c 'from usb.backend import libusb1; assert libusb1.get_backend() is not None; print("libusb OK")'
+```
+
+每轮运行整个命令块，它会新建输出目录。下面采 60 秒，五分钟改成 `--duration 300`。`--raw-first` 在 USB 采集期间保存原始字节，释放设备后再解析，适合密集收包。要提前停止按 **Ctrl+C**，等文件写完再断开 USB。
+
+```zsh
+base=$(mktemp -d "$HOME/DeckCapture.XXXXXXXX") &&
+run="$base/run" &&
+printf '本次记录在 %s\n' "$run" &&
+.venv/bin/python -B capture_snf2.py --raw-first --duration 60 --no-plots --output "$run"
+```
+
+`--output` 要求目录尚不存在。若连接多台，可用 `--device-index` 指定从 0 开始的 PyUSB 枚举序号。这个序号不是 OTA 的 `BUS:ADDRESS`。采集结束后直接到第 4 节。
+
+## 3. 离线复盘
+
+在 Finder 选中原来的 `raw.snf`，按 `⌥⌘C` 复制路径。运行下行后，粘贴文件绝对路径，回车。无需引号。
+
+```zsh
+read -r 'raw?raw.snf 的绝对路径 > '
+```
+
+以下命令只读原文件，重新生成一套数据，最后检查两份原始流是否相同。
+
+```zsh
+test -f "$raw" &&
+base=$(mktemp -d "$HOME/DeckReplay.XXXXXXXX") &&
+run="$base/replay" &&
+printf '复盘结果在 %s\n' "$run" &&
+python3 -B capture_snf2.py --input "$raw" --output "$run" --no-plots --no-network-report &&
+cmp "$raw" "$run/raw.snf" && echo RAW_OK
+```
+
+## 4. 查看结果
+
+在第 2 或 3 节的同一个终端执行。若此前关过终端，先把 `run` 设为当时打印的结果目录绝对路径。`RAW_OK` 仅表示保存的字节一致，仍要检查帧数和传输质量。
+
+```zsh
+python3 - "$run/summary.json" <<'PY'
+import json, sys
+from pathlib import Path
+s = json.loads(Path(sys.argv[1]).read_text())
+b = s["frame_budget"]
+print("地址数", len(s["sender_ids"]), "帧数", s["frames"], "最大帧长含 FCS", b["max_bytes_with_fcs"])
+print("回执数量分布", b["receipt_counts"])
+print("超过 256 B 的地址", {k: v for k, v in b["by_sender"].items() if v["over_256"]})
+for k in ("connection_error", "transport_crc_errors", "capture_sequence_gaps",
+          "pending_stream_bytes", "device_counter_reset", "device_counter_deltas"):
+    print(k, s[k])
 PY
 ```
 
-`frame_budget` 使用抓到的 UWB 字节数加 2 B FCS。报告仅覆盖被采集到的帧。未知 Boot 的旧机在等待更新时可能受其他节点的长帧影响。出现超过 256 B 的包时先排查混版、接入地址和升级准备情况。即使没有超长帧也不能凭此证明 Boot 版本或所有节点都在线。
+| 文件 | 用途 |
+| --- | --- |
+| `raw.snf` | 原始字节流，可能含未收完的末帧，优先保留 |
+| `frames.jsonl` | 每帧的 `raw_hex`、解析结果和 SRv2 的 `srv2_receipts` 等字段 |
+| `stats.jsonl` | 中继上报的设备统计 |
+| `receipts.csv` | 保留原 DSR 回执列。SRv2 回执看 `frames.jsonl` |
+| `summary.json` | 地址、帧长、回执数、连接错误、传输缺口和设备计数 |
 
-## 2. 检查电脑端工具
-
-macOS 可用 `brew install libusb pkg-config`。先停止采集，关闭占用 USB 的程序。以下从 `sniffer_storage` 运行。最后一条命令只枚举中继。
-
-```sh
-make ground_admin ground_ota test
-./ground_ota --self-test
-./ground_admin --command ota --dry-run
-./ground_ota --list-devices
-```
-
-采集与控制共用一个 USB 接口。控制程序先请求结束原始采集并清空存留的 IN 数据。USB 接口被占用、停止请求失败或仍持续有输入时，检查录制进程、中继版本和供电。勿直接忽略本地发射回执。`--device` 指定电脑上的中继，无法限制无线覆盖范围。`AC C0 00 01` 只表示中继完成一次发射。
-
-## 3. 应用更新与二级 Boot 更新
-
-应用更新继续用类型 1，链接地址 `0x08040000`。可先用 `./ground_ota --image-type firmware --file /path/to/app.bin --dry-run` 检查。详见[管理命令](ground_admin_macos_port.md)和[分片广播](ground_ota_macos_port.md)。类型 3 团队二级 Boot 使用 [fleet_ota.py](fleet.md) 自动发起接收请求，无需手动再发。下面的按键流程仅适用于类型 2。
-
-**试验性的二级 Boot**　先在一块可有线恢复的隔离样板上验证。每台设备首次必须通过 ST-Link 安装带团队公钥的 Recovery，确认 `0x08020000` 扇区可用，保留应用和备份。公钥应从可信渠道取得。临时试验私钥、裸 Boot BIN、飞控和中继固件均不得用作无线升级包。
-
-下面假设三个仓库平级，团队提供版本 1 的签名包和公钥。此处只做离线检查。
-
-```sh
-BOOT=../../adhoc-deck-bootloader
-PKG=/path/to/stage1-r1.pkg
-PUB=/path/to/team-public.pem
-python3 -B "$BOOT/Tools/stage1.py" verify "$PKG" --public "$PUB"
-./ground_ota --image-type bootloader --file "$PKG" --dry-run
-```
-
-`--dry-run` 检查目标、长度、版本和分片。它不验签。上一条 `verify` 与 Deck 端验签都需要通过。
-
-**以下会真实广播**　只用于专门授权的隔离台架，保持供电、禁止起飞、确认覆盖内只有目标实验板，且有可用 ST-Link 和备份。依 Boot 仓库说明，用 Deck 本机 PC14 按键在复位时进入维护，确认出现 `Maintenance active`。在 60 秒内开始，按枚举结果和实际签名版本修改 USB 地址与版本号。下例的 `1:7` 是示意。未完成单板验收不做机群升级。
-
-```sh
-./ground_ota --device 1:7 --image-type bootloader --file "$PKG" --confirm-stage1 1
-```
-
-核对提示中的包名、大小、版本和类型后才能手动确认。禁止 `--yes` 和 `--no-local-ack`。安装是否成功以板上日志、重启、应用通信和扇区回读为准。用 ST-Link 导出 `0x08020000` 起的 128 KiB 到 `slot1.bin`，再离线核对。
-
-```sh
-python3 -B "$BOOT/Tools/stage1.py" verify "$PKG" --public "$PUB" --slot slot1.bin
-```
-
-若维护未成功，先确认 Recovery 和原应用能否启动，必要时用有线备份恢复。这个流程没有远端逐机安装应答，不能将地面站发送完成数当作升级成功的机数。
+- 若 `frames` 为 0，先确认文件和中继格式。若 `connection_error` 有内容、CRC 错误或序号缺口明显，先排查 USB 和采集队列。设备计数重置时分段分析。`pending_stream_bytes` 表示未拼成完整记录的尾部字节。
+- `frame_budget` 在抓到的长度上加 2 B FCS。出现超过 256 B 的包时，升级前核对旧版 Boot 长帧兼容性。采集到的地址数、回执数、序号缺口都不能直接换算成实际机数、板上有效新距离或纯空口丢包率。
+- 私有分析脚本 `network_report.py` 可保留在 `capture_snf2.py` 同目录，提供返回字典的 `report(output_directory)`。只使用信任的脚本。`--no-network-report` 关闭该模块，`--no-plots` 关闭内置绘图。缺少私人模块也可生成上面五项。不要提交抓包、虚拟环境或未公开的分析脚本。

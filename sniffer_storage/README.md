@@ -1,8 +1,8 @@
-# Cross-platform Sniffer host
+# Sniffer 电脑端工具
 
-> 免逐机按键的二级 Boot 升级请看[团队地面站步骤](../Docs/fleet.md)。原来的类型 2 仍需维护按键。
-
-> 使用同学的 `capture.py` 或记录 `raw.snf` 的设备，请用[新版 SNF2 采集与维护说明](../Docs/snf2_boot.md)。下文 `sniffer_storage` 的 18 字节上行数据格式属于旧采集链路。
+- 读取 `raw.snf` 或使用旧 `capture.py` 的同学，按 [SNF2 采集与离线解析](../Docs/snf2_boot.md)使用 `capture_snf2.py`。可保留原来的分析脚本。
+- 广播团队 `.fleet` 或应用 `.bin`，按[地面站操作手册](../Docs/fleet.md)逐步执行。旧中继参数见[下方说明](#旧版-utxd-地面站的-ota-确认)。现场无需私钥。
+- 下文的 `sniffer_storage` 采集程序只解析旧版 18 B 元数据流。USB 中继固件决定采集格式，扩展名不能转换格式。
 
 `sniffer_storage` captures the firmware's raw Sniffer byte stream without changing its wire or file format:
 
@@ -37,27 +37,9 @@ The macOS Makefile uses `pkg-config` first and enables `-std=c11 -Wall -Wextra -
 
 适用现象是飞机已进入升级等待，电脑却只读到先前的测距尾片，随后报本地 TX ACK 超时。兼容模式会先核对诊断页，再用带标记的 USB 本机回显隔开历史数据。每次完整下行后，若等待时间达到 6、40、200 ms，工具各最多补发一次 USB 本机回显。回显不会触发额外的 OTA 广播。工具只接受独立的四字节 `AC C0 00 01`，整体等待上限仍为 1500 ms。该确认只证明地面站本地发射完成，安装结果需在各 Deck 上核对。
 
-在 `sniffer_storage` 中运行。先退出抓包、cfclient 和其他占用该 USB 接口的软件。若上次 USB 下行写到一半中断，旧中继可能还在等剩余载荷，**先给地面站彻底断电重启**，再查询 USB 地址。请勿用回显或下一条命令补齐旧载荷。
+先退出抓包、cfclient 和占用该 USB 接口的程序。若上次 USB 下行写到一半中断，旧中继可能还在等剩余载荷。**先给地面站断开 USB 和自身电池，再正常上电**，重新查询 USB 地址。不要用回显或下一条命令补齐旧载荷。
 
-```zsh
-make ground_admin ground_ota
-./ground_ota --list-devices
-# 替换为刚查到的地址与已核验的普通应用路径
-relay=2:7
-app=/path/to/application.bin
-./ground_admin --device "$relay" --legacy-usb --command ota --dry-run
-./ground_ota --device "$relay" --legacy-usb --image-type firmware --file "$app" --dry-run
-```
-
-以下操作会向整个当前信道广播。确认仅有本次授权、静置禁飞、供电稳定且 Boot 兼容的实验机。入口成功后先核对目标处于接收状态，再单独运行第二条并按提示确认。入口或分片未确认时停止核查，禁止自动重发或跳过 ACK。
-
-```zsh
-./ground_admin --device "$relay" --legacy-usb --command ota --verbose
-# 确认下位机已进入 OTA 接收状态后单独运行
-./ground_ota --device "$relay" --legacy-usb --image-type firmware --file "$app"
-```
-
-`fleet_ota.py` 也接受相同选项，并传给两个工具。签名、目标和人工确认步骤不变。[普通应用与二级 Boot 常用命令](../Docs/fleet.md)提供了两种地面站的参数选择。
+按[连接地面站](../Docs/fleet.md#连接地面站)设置 `usb=(--legacy-usb)`。该变量只对当前 zsh 终端有效。`fleet_ota.py` 会把这个选项交给两个发送工具，无需修改包或重复发送入口。切回 SNF2 时恢复 `usb=()`。
 
 ## Automatic USB device selection
 
@@ -153,11 +135,11 @@ Run `./sniffer_storage --help` for VID/PID, interface, endpoint, timeout, and ou
 
 ## Raw Bulk OUT sending and its boundary
 
-No application-level host-to-Sniffer command protocol or device-side handler exists in this repository. The external Crazyflie USB stack is also absent, and this repository explicitly does not contain directly flashable Sniffer firmware. For that reason the host does not invent a command type or claim that a command was executed.
+The low-level `sniffer_storage --send-hex` option sends caller-supplied USB data. Use the [dedicated OTA tools](../Docs/fleet.md) for upgrades. The relay firmware lives in the separate [Forwarder repository](https://github.com/SEU-NetSI/crazyflie-firmware-forwarder/tree/adhocuwb).
 
-For firmware that already defines an exact USB/CRTP packet, the host can transfer caller-supplied bytes through a descriptor-validated Bulk OUT endpoint:
+The template below requires the exact endpoint, bus address and packet format of the installed firmware. Do not paste the placeholders into a terminal.
 
-```bash
+```text
 ./sniffer_storage \
   --device BUS:ADDRESS \
   --endpoint-out 0x01 \

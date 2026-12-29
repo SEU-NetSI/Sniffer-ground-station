@@ -1,6 +1,6 @@
-# ground_ota macOS 移植与使用说明
+# ground_ota 广播协议与参数参考（macOS）
 
-> **先确认目标**　[SNF2 采集与维护](snf2_boot.md)。应用使用类型 1。类型 2 需板上按键确认。类型 3 使用[团队签名升级工具](fleet.md)，需预先安装 FleetRecovery。
+日常升级按[地面站操作手册](fleet.md)执行。普通应用 `.bin` 用类型 1，独立按键维护 `.pkg` 用类型 2，团队 `.fleet` 用类型 3。类型 3 要由 `fleet_ota.py` 验证两份签名并确认范围。本文命令均从地面站仓库根目录运行。
 
 ## 程序架构与通信方向
 
@@ -38,7 +38,7 @@ OTA payload 以 6 字节 little-endian header 开始：
 | 2 | 2 | body 长度 |
 | 4 | 2 | DATA chunk index；START/END 使用 `0` |
 
-类型 3 的 START body 为 160 B，包含长度、CRC、授权范围、版本和两份签名。类型 1 和 2 的 START body 为 8 字节，依次包含 32 位镜像长度和 CRC32。DATA body 最大为 224 字节，END 没有 body。CRC 使用 CRC-32/ISO-HDLC。应用 BIN 链接到 0x08040000，最大 262112 字节。二级 Boot 链接到 0x08020000，原始镜像最大 130960 字节，加入 80 字节签名尾部后的 .pkg 最大 131040 字节。
+类型 3 的 START body 为 160 B，包含长度、CRC、授权范围、版本和两份签名。类型 1 和 2 的 START body 为 8 字节，依次包含 32 位镜像长度和 CRC32。DATA body 最大为 224 字节，END 没有 body。CRC 使用 CRC-32/ISO-HDLC。应用 BIN 链接到 0x08040000，最大 262112 字节。二级 Boot 链接到 0x08020000，原始镜像最大 130960 字节，加入 80 字节签名尾部后的 .pkg 最大 131040 字节。类型 3 的 .fleet 文件额外包含 160 字节授权，合计最大 131200 字节。
 
 每条消息默认重复发送 3 次，作为固定广播冗余，不是收到远端 NACK 后的自适应重试。程序先广播约 10.24 秒 START announcement，为已经进入 OTA receive mode 的节点提供接收窗口，然后发送 DATA 和 END。这个 START 阶段是 OTA 协议时序，不是 USB 启动卡顿，不应通过缩短 `--timeout-ms` 消除。
 
@@ -107,7 +107,9 @@ make -C sniffer_storage -B ground_ota
 --file PATH             应用 BIN、二级 Boot 签名包 .pkg 或 .fleet 路径
 --image-type VALUE      firmware/1（默认）、bootloader/2 或 fleet/3。批量模式使用 fleet_ota.py 验签和确认
 --confirm-stage1 N      实际发送二级 Boot 必须给出与签名包一致的版本号
---device BUS:ADDRESS    精确选择设备；仍接受旧版匹配序号
+--all                   仅在发送 DCA1 全队包时使用，不能扩大名单
+--legacy-usb            仅用于已确认兼容的旧 UTXD 中继，实发需指定 --device
+--device BUS:ADDRESS    精确选择设备
 --vid VALUE             默认 0x0483
 --pid VALUE             默认 0x5740
 --interface VALUE       默认 0
@@ -145,53 +147,41 @@ ACK 总等待窗口按单调时钟的实际经过时间计算。Bulk IN 同时�
 system_profiler SPUSBDataType
 ```
 
-## 安全验证示例
+## 离线自检
 
-先运行不访问硬件的内置测试：
-
-```sh
+```zsh
 ./sniffer_storage/ground_ota --self-test
 ```
 
-构造 firmware OTA 全流程，但不打开 USB、不发送数据且不等待协议延时：
+`--dry-run` 会检查分区、长度、类型和分片，**不会验签**。请按[第 2 节](fleet.md#2-更新二级-boot)先用 `fleet_ota.py` 验签，再做团队包的分片检查。普通应用检查、通知和发送看[第 3 节](fleet.md#3-更新普通应用)。为避免重复触发接收、选错文件或漏掉本地 ACK，不要跳过交互确认与回读。
 
-```sh
-./sniffer_storage/ground_ota \
-  --file /path/to/firmware.bin \
-  --image-type firmware \
-  --dry-run
+## 按键维护
+
+仅用于已核对的类型 2、有独立公钥的维护设备。团队 FleetRecovery 日常升级跳过本节。应先持有正确公钥和对应的原始 `.pkg`，确保终端已配置 OpenSSL 3，使用下列离线检查。示例假设仓库平级，每次提示一项，输入实际绝对路径或整数。
+
+```zsh
+boot=../adhoc-deck-bootloader
+read -r 'button_pkg?按键包 .pkg 的绝对路径 > '
+read -r 'button_pub?对应公钥 PEM 的绝对路径 > '
+read -r 'button_rev?发布版本整数 > '
+python3 -B "$boot/Tools/stage1.py" verify "$button_pkg" --public "$button_pub" &&
+./sniffer_storage/ground_ota --image-type bootloader --file "$button_pkg" --confirm-stage1 "$button_rev" --dry-run
 ```
 
-先用 Boot 仓库的 `Tools/stage1.py verify` 验证签名，再使用 dry-run 检查目标和分片。签名检查由 Recovery 在板端再次执行。二级 Boot 实发需显式选定 USB 中继，不能使用 `--yes` 或 `--no-local-ack`。
+只有验签通过、版本和接收设备一致才能继续。确保落地、解除武装、供电稳定、现场仅有获授权的目标。按 [Bootloader 按键维护说明](https://github.com/SEU-NetSI/adhoc-deck-bootloader/blob/feature/ota-integration/README.md)使用目标板的维护键。先枚举中继并记录 USB 地址，出现 `Maintenance active` 后在 60 秒内发送。此流程不发 `ground_admin` 的 OTA 请求。
 
-```sh
-./sniffer_storage/ground_ota \
-  --file /path/to/stage1-r1.pkg \
-  --image-type bootloader \
-  --dry-run
+```zsh
+./sniffer_storage/ground_ota --list-devices
+read -r 'relay?本次 USB 中继 BUS:ADDRESS > '
 ```
 
-对小镜像调试 metadata 时可追加 `--verbose`。大镜像会产生大量重复输出，常规 dry-run 可以省略该选项。
+**实际发送**。下面按新中继写，已确认为旧 UTXD v1 的设备再按[兼容说明](../sniffer_storage/README.md#旧版-utxd-地面站的-ota-确认)添加 `--legacy-usb`。
 
-## 实际运行模板
-
-只有在中继协议已经确认、接收端处于 OTA receive mode、镜像类型和 CRC 预期明确、供电和恢复路径可靠且现场允许广播升级时，才使用非 dry-run 模式：
-
-```sh
-./sniffer_storage/ground_ota \
-  --file /path/to/firmware.bin \
-  --image-type firmware \
-  --device BUS:ADDRESS \
-  --vid 0x0483 --pid 0x5740 \
-  --interface 0 --endpoint-out 0x01 --endpoint-in 0x81 \
-  --timeout-ms 1000 --verbose
+```zsh
+./sniffer_storage/ground_ota --device "$relay" --image-type bootloader --file "$button_pkg" --confirm-stage1 "$button_rev"
 ```
 
-程序会显示镜像路径、image type、大小、CRC32 和 chunk 数，然后要求输入 `YES`。建议保留这一步人工确认，不要在首次集成或现场状态不明确时使用 `--yes`。
-
-默认会为每次 UWB 发送等待本地 ACK。除非协议负责人已经确认中继不提供该 ACK 且允许继续广播，否则不要使用 `--no-local-ack`。不要同时运行 cfclient 或其他占用同一 USB interface 的程序。
-
-目的地址固定为 `0xFFFF`，所有处于兼容 OTA 接收模式且能收到该广播的节点都可能受影响。主机显示 `OTA broadcast completed` 也只代表发送流程完成，不能单独作为远端升级成功证明。
+按提示确认，保持供电到重启。用 ST-Link 取回完整的扇区 1，再给上面的 `stage1.py verify` 命令追加 `--slot` 和回读文件路径。
 
 ## 常见错误
 
@@ -201,7 +191,7 @@ system_profiler SPUSBDataType
 - endpoint direction mismatch：Bulk IN 必须包含方向位 `0x80`，Bulk OUT 不得包含该位。
 - Bulk OUT/IN timeout：核对 interface、endpoint 和线缆；`--timeout-ms` 是单次 USB transfer 超时，不会取消约 10 秒 START announcement。
 - macOS 仍出现 `USB link-select request failed`：可能正在运行旧二进制，应使用 `make -C sniffer_storage -B ground_ota` 重建并确认执行路径。
-- `BIN must contain at least one byte` / `BIN is too large`：使用非空原始 BIN，且大小不得超过 262112 字节。
+- 应用大小或目标检查失败时，确认文件为 10–262112 字节且链接到 `0x08040000` 的应用 BIN。
 - `Timed out waiting for relay UWB TX completion ACK`：先确认运行的是按实际时间等待的新主机程序，再确认中继支持 `0x0000CCCD` typed downlink、type `11` 和 `AC C0 00 01` 本地 TX ACK。若中继用零等待 `usbTrySendData()` 排队 ACK，USB 队列满时也可能丢弃 ACK；需查看相应固件的 `otaUsbAckDroppedCount` 等计数验证。主机等待修复不能恢复已被中继丢弃的 ACK；该错误不能通过接收端已经刷写成功来替代判断。
 - `OTA send failed: phase=... chunk=... repeat=... sequence=...`：根据日志定位失败阶段；修复连接或协议问题后，应从完整 OTA 流程重新开始。
 - 接收端没有 OTA 日志：确认其已进入 OTA receive mode、监听 type `11`，且镜像类型与固件设计一致。
@@ -211,4 +201,4 @@ system_profiler SPUSBDataType
 
 `--dry-run` 和 `--self-test` 不会打开 USB。`--list-devices` 只枚举设备。任何带有效镜像的非 dry-run 执行都会在确认后至少广播 START，不能作为只打开设备或只测试 ACK 的无副作用命令。
 
-不要把本地 `AC C0 00 01` 或主机的 `OTA broadcast completed` 当作端到端升级成功证明，也不要在飞行中、接收端模式未知或固件协议未确认时发送 OTA。
+不要把本地 `AC C0 00 01` 或主机的 `Local broadcast completed` 当作端到端升级成功证明，也不要在飞行中、接收端模式未知或固件协议未确认时发送 OTA。

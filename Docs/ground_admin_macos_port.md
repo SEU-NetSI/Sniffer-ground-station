@@ -1,6 +1,8 @@
-# ground_admin macOS 移植与使用说明
+# ground_admin 管理命令参考（macOS）
 
-> [SNF2 操作顺序](snf2_boot.md)　退出记录器并释放 USB。管理工具会先请求停止采集并清空残留 USB 输入。旧设备不支持该请求时应先核对中继版本。`ota` 请求进入接收态。普通应用手动发送该命令，团队二级 Boot 由 [fleet_ota.py](fleet.md) 自动发送。仅旧类型 2 需要本机按键维护。
+日常更新请按[地面站操作手册](fleet.md)操作。普通应用 OTA 使用本工具发进入接收态的通知，团队二级 Boot 的通知由 `fleet_ota.py` 自动发出。先退出[采集程序](snf2_boot.md)并释放 USB。
+
+以下命令均在 `Sniffer-ground-station` 根目录执行。已在 `sniffer_storage` 目录时先返回上一级。
 
 ## 程序架构与通信方向
 
@@ -60,6 +62,7 @@ make -C sniffer_storage -B sniffer_storage
 --endpoint-out VALUE  默认 0x01
 --timeout-ms VALUE    默认 1000
 --list-devices        列出匹配 VID/PID 的 BUS:ADDRESS
+--legacy-usb          仅供已确认兼容的旧 UTXD 中继执行 ota，实发时指定 --device
 --command NAME        发送一个命令后退出
 --no-ack              发送后不等待 ACK
 --verbose             打印传输字节
@@ -78,25 +81,13 @@ make -C sniffer_storage -B sniffer_storage
 system_profiler SPUSBDataType
 ```
 
-## 安全示例与实际运行模板
+## 不连接硬件检查报文
 
-不会访问硬件的包构造验证：
-
-```sh
-./sniffer_storage/ground_admin --dry-run --command arm --verbose
+```zsh
+./sniffer_storage/ground_admin --dry-run --command ota --verbose
 ```
 
-实际硬件模板如下。ADMIN 命令会改变飞行器状态；确认固件协议、现场安全和预期命令后，把 `BUS:ADDRESS` 与 `COMMAND` 替换为真实值：
-
-```sh
-./sniffer_storage/ground_admin \
-  --device BUS:ADDRESS \
-  --vid 0x0483 --pid 0x5740 \
-  --interface 0 --endpoint-out 0x01 --endpoint-in 0x81 \
-  --timeout-ms 1000 --command COMMAND --verbose
-```
-
-不带 `--command` 会进入交互模式。不要同时运行 cfclient 或其他占用同一 USB interface 的程序。`reboot`、`ota`、飞行控制类命令都不是只读操作。
+看到 `DRY RUN: USB transfer skipped` 即可。真实入口命令见[应用 OTA 第 3 节](fleet.md#3-更新普通应用)。通知覆盖当前信道。`--device` 只选择 USB 中继。不带 `--command` 会进入交互模式，发送前务必核对所选命令及现场设备。OTA 时保持本地 ACK 检查开启。
 
 ## 常见错误
 
@@ -105,4 +96,4 @@ system_profiler SPUSBDataType
 - `could not open` / `claim interface failed`：关闭 cfclient 和其他占用程序，检查 interface 参数；Windows 需绑定 WinUSB/libusbK。
 - `USB link-select request failed: LIBUSB_ERROR_TIMEOUT`：如果随后 Bulk OUT/IN 和 ACK 正常，该 control request 超时可能不是致命错误。`--timeout-ms` 同时控制该请求和 Bulk transfer，增大该值也会增加启动等待时间；可先使用默认值，并用交互模式避免每条命令重复启动。
 - `Required endpoint`、Bulk IN/OUT 错误或 timeout：用设备描述符核实 interface 和端点，确认 IN 端点含方向位 `0x80`，OUT 端点不含该位。
-- ACK timeout：确认固件支持该下行协议和 `AC C0 00 01` ACK；只有明确不需要 ACK 时才使用 `--no-ack`。
+- ACK timeout：确认固件支持该下行协议和 `AC C0 00 01` ACK；OTA 不允许用 `--no-ack` 掩盖超时。

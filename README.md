@@ -1,8 +1,18 @@
-# Drone Communication Simulation System
+# Sniffer-ground-station
 
-> 免逐机按键的二级 Boot 升级请看[团队地面站步骤](Docs/fleet.md)。原来的类型 2 仍需维护按键。
+## 地面站常用操作
 
-> SNF2 用户请从[地面站采集与维护](Docs/snf2_boot.md)开始。保留原来的分析脚本。旧的 18 字节元数据流和带帧校验的 SNF2 使用不同的解析器。
+用 VS Code 打开本仓库根目录，点 **终端 → 新建终端**。电脑工具放在 `sniffer_storage/`，使用 Python 或 Make。以下按任务选择一份指南。
+
+| 任务 | 操作入口 |
+| --- | --- |
+| 记录 USB 原始数据、离线重算、看回执统计 | [SNF2 采集与解析](Docs/snf2_boot.md) |
+| 首次给已有应用的 Deck 安装 FleetRecovery | [Bootloader 的 VS Code 配置与 ST-Link 烧录](https://github.com/SEU-NetSI/adhoc-deck-bootloader/blob/feature/ota-integration/Docs/fleet.md) |
+| 领取签名包并无线升级二级 Boot | [下载 `.fleet`](https://github.com/SEU-NetSI/adhoc-deck-bootloader/blob/feature/ota-integration/Docs/fleet-actions.md) → [准备、验签、广播和回读](Docs/fleet.md#2-更新二级-boot) |
+| 更新普通 Deck 应用 | [地面站操作手册第 1、3、4 节](Docs/fleet.md) |
+| 旧版 18 B 采集、UTXD USB 兼容选项 | [旧版中继说明](sniffer_storage/README.md) |
+
+采集与升级共用 USB，切换前先退出正在使用中继的程序。下面保留通信仿真相关说明，单独采集或升级无需构建仿真系统。
 
 ## Project Overview
 
@@ -124,11 +134,11 @@ make
 Listens on port 8888, waits for drones with prompt: `Waiting for drones to connect...`
 
 #### (2) Start Drone Nodes
-Open a new terminal for each drone:
+Open a new terminal for each drone. Replace `1` with the address of that drone.
+
 ```bash
-./drone <drone_address>
+./drone 1
 ```
-Example: `./drone 1`
 
 #### (3) System Operation Logic
 - Upon all nodes connecting, the controller reads `data/simulation_dep.csv`.
