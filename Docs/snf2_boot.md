@@ -64,7 +64,7 @@ make ground_admin ground_ota test
 
 ## 3. 应用更新与二级 Boot 更新
 
-应用更新继续用类型 1，链接地址 `0x08040000`。可先用 `./ground_ota --image-type firmware --file /path/to/app.bin --dry-run` 检查。详见[管理命令](ground_admin_macos_port.md)和[分片广播](ground_ota_macos_port.md)。`ground_admin --command ota` 会请求应用更新，不能用于开启二级 Boot 维护。
+应用更新继续用类型 1，链接地址 `0x08040000`。可先用 `./ground_ota --image-type firmware --file /path/to/app.bin --dry-run` 检查。详见[管理命令](ground_admin_macos_port.md)和[分片广播](ground_ota_macos_port.md)。类型 3 团队二级 Boot 使用 [fleet_ota.py](fleet.md) 自动发起接收请求，无需手动再发。下面的按键流程仅适用于类型 2。
 
 **试验性的二级 Boot**　先在一块可有线恢复的隔离样板上验证。每台设备首次必须通过 ST-Link 安装带团队公钥的 Recovery，确认 `0x08020000` 扇区可用，保留应用和备份。公钥应从可信渠道取得。临时试验私钥、裸 Boot BIN、飞控和中继固件均不得用作无线升级包。
 

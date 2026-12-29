@@ -31,6 +31,34 @@ make test
 
 The macOS Makefile uses `pkg-config` first and enables `-std=c11 -Wall -Wextra -Wpedantic`.
 
+## 旧版 UTXD 地面站的 OTA 确认
+
+仅在确定地面站使用支持 UTXD v1 诊断和 CRTP link echo 的实验室批量 USB 固件时，加上 `--legacy-usb`。SNF2 继续用原命令。只看到相同的 USB 型号无法区分这两种固件。
+
+适用现象是飞机已进入升级等待，电脑却只读到先前的测距尾片，随后报本地 TX ACK 超时。兼容模式会先核对诊断页，再用带标记的 USB 本机回显隔开历史数据。每次完整下行后，若等待时间达到 6、40、200 ms，工具各最多补发一次 USB 本机回显。回显不会触发额外的 OTA 广播。工具只接受独立的四字节 `AC C0 00 01`，整体等待上限仍为 1500 ms。该确认只证明地面站本地发射完成，安装结果需在各 Deck 上核对。
+
+在 `sniffer_storage` 中运行。先退出抓包、cfclient 和其他占用该 USB 接口的软件。若上次 USB 下行写到一半中断，旧中继可能还在等剩余载荷，**先给地面站彻底断电重启**，再查询 USB 地址。请勿用回显或下一条命令补齐旧载荷。
+
+```zsh
+make ground_admin ground_ota
+./ground_ota --list-devices
+# 替换为刚查到的地址与已核验的普通应用路径
+relay=2:7
+app=/path/to/application.bin
+./ground_admin --device "$relay" --legacy-usb --command ota --dry-run
+./ground_ota --device "$relay" --legacy-usb --image-type firmware --file "$app" --dry-run
+```
+
+以下操作会向整个当前信道广播。确认仅有本次授权、静置禁飞、供电稳定且 Boot 兼容的实验机。入口成功后先核对目标处于接收状态，再单独运行第二条并按提示确认。入口或分片未确认时停止核查，禁止自动重发或跳过 ACK。
+
+```zsh
+./ground_admin --device "$relay" --legacy-usb --command ota --verbose
+# 确认下位机已进入 OTA 接收状态后单独运行
+./ground_ota --device "$relay" --legacy-usb --image-type firmware --file "$app"
+```
+
+`fleet_ota.py` 也接受相同选项，并传给两个工具。签名、目标和人工确认步骤不变。[普通应用与二级 Boot 常用命令](../Docs/fleet.md)提供了两种地面站的参数选择。
+
 ## Automatic USB device selection
 
 When exactly one matching UWB USB device is connected, capture can start without

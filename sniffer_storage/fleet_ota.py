@@ -75,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--file", type=Path, required=True, help="带签名的 .fleet 文件")
     parser.add_argument("--public", type=Path, default=HERE / "fleet-public.pub")
+    parser.add_argument("--legacy-usb", action="store_true", help="仅用于支持 UTXD v1 诊断的旧地面站，启用本机 USB 回显同步")
     parser.add_argument("--device", help="USB BUS:ADDRESS，多台中继时必填")
     parser.add_argument("--confirm-stage1", type=int, help="额外核对版本，仍需人工确认")
     parser.add_argument("--send", action="store_true", help="确认后广播，默认仅离线验证")
@@ -103,6 +104,8 @@ def main():
             ota.append("--all")
         admin = [ADMIN, "--command", "ota"]
         for command in (ota, admin):
+            if args.legacy_usb:
+                command.append("--legacy-usb")
             subprocess.run([*command, "--dry-run"], check=True, stdout=subprocess.DEVNULL)
         device = relay(args.device)
         print(f"USB 地面站 {device}。进入 OTA 的命令会广播给当前信道的所有设备，未列入名单的设备也可能重启。")

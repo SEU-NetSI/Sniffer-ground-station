@@ -113,6 +113,7 @@ typedef struct {
     bool listDevices;
     bool assumeYes;
     bool dryRun;
+    bool legacyUsb;
     bool verbose;
     bool selfTestOnly;
     bool waitForLocalAck;
@@ -155,6 +156,7 @@ static void printUsage(const char *program)
            CF_USB_EP_IN);
     printf("  --endpoint-out <value>     Bulk OUT endpoint (default 0x%02X)\n",
            CF_USB_EP_OUT);
+    printf("  --legacy-usb        UTXD v1 relay USB echo sync (OTA only, needs --device BUS:ADDRESS)\n");
     printf("  --timeout-ms <value>       Bulk transfer timeout (default %u ms)\n",
            USB_TRANSFER_TIMEOUT_MS);
     printf("  --list-devices             List matching USB devices and exit\n");
@@ -270,6 +272,7 @@ static bool parseOptions(int argc, char **argv, Options *options)
     options->listDevices = false;
     options->assumeYes = false;
     options->dryRun = false;
+    options->legacyUsb = false;
     options->verbose = false;
     options->selfTestOnly = false;
     options->waitForLocalAck = true;
@@ -362,6 +365,8 @@ static bool parseOptions(int argc, char **argv, Options *options)
             options->assumeYes = true;
         } else if (strcmp(argv[i], "--no-local-ack") == 0) {
             options->waitForLocalAck = false;
+        } else if (strcmp(argv[i], "--legacy-usb") == 0) {
+            options->legacyUsb = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             options->verbose = true;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
@@ -372,6 +377,15 @@ static bool parseOptions(int argc, char **argv, Options *options)
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return false;
         }
+    }
+
+    if (options->legacyUsb &&
+        (options->vid != CF_USB_VID_DEFAULT || options->pid != CF_USB_PID_DEFAULT ||
+         options->interfaceNumber != CF_USB_INTERFACE || options->endpointIn != CF_USB_EP_IN ||
+         options->endpointOut != CF_USB_EP_OUT || !options->waitForLocalAck ||
+         (!options->dryRun && options->busNumber < 0))) {
+        fprintf(stderr, "--legacy-usb needs OTA with ACK, a standard relay and --device BUS:ADDRESS\n");
+        return false;
     }
 
     if ((options->endpointIn & LIBUSB_ENDPOINT_DIR_MASK) != LIBUSB_ENDPOINT_IN ||
@@ -901,20 +915,22 @@ static bool prepareUsbInterface(libusb_device_handle *handle,
     }
 
 #if !defined(__APPLE__)
-    result = libusb_control_transfer(handle,
-                                     LIBUSB_ENDPOINT_OUT |
-                                         LIBUSB_REQUEST_TYPE_VENDOR |
-                                         LIBUSB_RECIPIENT_DEVICE,
-                                     0x01, 0, 1, NULL, 0,
-                                     options->timeoutMs);
-    if (result < 0) {
-        fprintf(stderr,
-                "Warning: USB link-select request failed: %s; continuing.\n",
-                libusb_error_name(result));
+    if (!options->legacyUsb) {
+        result = libusb_control_transfer(handle,
+                                         LIBUSB_ENDPOINT_OUT |
+                                             LIBUSB_REQUEST_TYPE_VENDOR |
+                                             LIBUSB_RECIPIENT_DEVICE,
+                                         0x01, 0, 1, NULL, 0,
+                                         options->timeoutMs);
+        if (result < 0) {
+            fprintf(stderr,
+                    "Warning: USB link-select request failed: %s; continuing.\n",
+                    libusb_error_name(result));
+        }
     }
 #endif
 
-    if (!relayPrepareControl(handle, options->endpointIn, options->timeoutMs)) {
+    if (!relayPrepareControl(handle, options->endpointIn, options->timeoutMs, options->legacyUsb)) {
         (void)libusb_release_interface(handle, options->interfaceNumber);
         return false;
     }
@@ -929,13 +945,16 @@ static void restoreUsbInterface(libusb_device_handle *handle,
     }
 
 #if !defined(__APPLE__)
-    (void)libusb_control_transfer(handle,
-                                  LIBUSB_ENDPOINT_OUT |
-                                      LIBUSB_REQUEST_TYPE_VENDOR |
-                                      LIBUSB_RECIPIENT_DEVICE,
-                                  0x01, 0, 0, NULL, 0,
-                                  options->timeoutMs);
+    if (!options->legacyUsb) {
+        (void)libusb_control_transfer(handle,
+                                      LIBUSB_ENDPOINT_OUT |
+                                          LIBUSB_REQUEST_TYPE_VENDOR |
+                                          LIBUSB_RECIPIENT_DEVICE,
+                                      0x01, 0, 0, NULL, 0,
+                                      options->timeoutMs);
+    }
 #endif
+    if (options->legacyUsb) relayRestoreLink(handle, options->timeoutMs);
     (void)libusb_release_interface(handle, options->interfaceNumber);
 }
 
@@ -987,8 +1006,8 @@ static bool writePayloadPackets(libusb_device_handle *handle,
 
 static bool waitForLocalTxAck(libusb_device_handle *handle, const Options *options)
 {
-    return relayWaitAck(handle, options->endpointIn, options->timeoutMs,
-                        LOCAL_TX_ACK_TIMEOUT_MS, options->verbose);
+    return relayWaitReply(handle, options->endpointIn, options->timeoutMs,
+                          LOCAL_TX_ACK_TIMEOUT_MS, options->verbose, options->legacyUsb, NULL);
 }
 
 static bool sendOtaPayload(libusb_device_handle *handle,
@@ -1299,6 +1318,10 @@ int main(int argc, char **argv)
 
 cleanup:
     if (interfaceClaimed) {
+        if (options.legacyUsb && result != EXIT_SUCCESS) {
+            fprintf(stderr, "Unconfirmed OTA. Do not retry automatically. If a USB OUT record "
+                            "was interrupted, power-cycle the legacy relay before retrying.\n");
+        }
         restoreUsbInterface(usbHandle, &options);
     }
     if (usbHandle != NULL) {
